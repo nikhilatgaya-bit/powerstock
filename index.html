@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PowerStock</title>
+<meta name="theme-color" content="#1B3A63">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PowerStock">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<style>
+  :root{ --navy:#1B3A63; --amber:#E8A93B; --red:#B33A2A; }
+  *{box-sizing:border-box;}
+  html,body{margin:0;height:100%;background:var(--navy);overscroll-behavior:none;font-family:-apple-system,'Segoe UI',Roboto,Arial,sans-serif;}
+  #app{position:fixed;inset:0;width:100%;height:100%;border:0;background:#F3F5F7;}
+  /* splash: shown from the cached launcher instantly, until the app says it is ready */
+  #splash{position:fixed;inset:0;z-index:20;background:var(--navy);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;text-align:center;padding:24px;transition:opacity .25s;}
+  #splash.hide{opacity:0;pointer-events:none;}
+  #splash .logo{width:96px;height:96px;border-radius:22px;}
+  #splash h1{margin:0;font-size:26px;letter-spacing:.3px;}
+  .ring{width:30px;height:30px;border:3px solid rgba(255,255,255,.3);border-top-color:#fff;border-radius:50%;animation:sp .8s linear infinite;}
+  @keyframes sp{to{transform:rotate(360deg);}}
+  #splashMsg{font-size:17px;line-height:1.5;max-width:320px;min-height:26px;}
+  #splash button{margin-top:4px;border:0;border-radius:12px;padding:15px 26px;font-size:18px;font-weight:700;background:var(--amber);color:#1A2332;cursor:pointer;}
+  .hidden{display:none !important;}
+  /* update bar */
+  #updateBar{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:30;background:#1F7A4C;color:#fff;border-radius:12px;padding:12px 14px;display:flex;align-items:center;gap:12px;font-size:16px;box-shadow:0 6px 20px rgba(0,0,0,.3);}
+  #updateBar span{flex:1;}
+  #updateBar button{border:0;border-radius:9px;padding:10px 16px;font-size:16px;font-weight:700;background:#fff;color:#1F7A4C;}
+  /* camera scanner (shown on top of the app) */
+  #scan{position:fixed;inset:0;z-index:40;background:#111827;color:#fff;display:none;flex-direction:column;}
+  #scan.open{display:flex;}
+  #scan header{padding:calc(14px + env(safe-area-inset-top)) 16px 8px;text-align:center;}
+  #scan header h2{margin:0;font-size:20px;}
+  #scan header p{margin:6px 0 0;font-size:15px;opacity:.8;}
+  #reader{width:100%;max-width:520px;margin:6px auto 0;padding:0 12px;}
+  #reader video{width:100% !important;border-radius:14px;}
+  #scanStatus{margin:14px auto 0;width:calc(100% - 24px);max-width:520px;padding:14px;border-radius:12px;background:#1F2937;text-align:center;font-size:17px;line-height:1.45;}
+  #scanStatus.err{color:#fca5a5;} #scanStatus.ok{color:#86efac;}
+  #scan .actions{margin-top:auto;padding:14px 12px calc(14px + env(safe-area-inset-bottom));}
+  #scan .actions button{display:block;width:100%;max-width:520px;margin:0 auto;border:0;border-radius:12px;padding:16px;font-size:18px;font-weight:700;background:#374151;color:#fff;cursor:pointer;}
+</style>
+</head>
+<body>
+
+<iframe id="app" title="PowerStock" allow="clipboard-write"></iframe>
+
+<div id="splash">
+  <img class="logo" src="icon-192.png" alt="">
+  <h1>PowerStock</h1>
+  <div class="ring" id="ring"></div>
+  <div id="splashMsg">Opening…</div>
+  <button id="retryBtn" class="hidden" onclick="loadApp()">Try again</button>
+</div>
+
+<div id="updateBar" class="hidden"><span>Update ready.</span><button onclick="location.reload()">Reload</button></div>
+
+<div id="scan" aria-modal="true" role="dialog">
+  <header><h2>📷 Scan barcode</h2><p>Point the camera at the serial barcode.</p></header>
+  <div id="reader"></div>
+  <div id="scanStatus">Starting camera…</div>
+  <div class="actions"><button onclick="cancelScan()">✕ Close camera</button></div>
+</div>
+
+<script src="config.js"></script>
+<script src="html5-qrcode.min.js"></script>
+<script>
+(function () {
+  var APP_URL = String(window.POWERSTOCK_APP_URL || '');
+  var EXTRA_ORIGINS = window.POWERSTOCK_EXTRA_ORIGINS || [];   // for testing only
+  var frame = document.getElementById('app');
+  var splash = document.getElementById('splash');
+  var splashMsg = document.getElementById('splashMsg');
+  var ring = document.getElementById('ring');
+  var retryBtn = document.getElementById('retryBtn');
+  var appWin = null, appOrigin = null;
+  var appReady = false, slowTimer = null;
+
+  // ---------- who may talk to the launcher ----------
+  function isAppOrigin(o) {
+    return o === 'https://script.google.com' ||
+      /^https:\/\/([a-z0-9-]+\.)*googleusercontent\.com$/.test(o) ||
+      EXTRA_ORIGINS.indexOf(o) !== -1;
+  }
+  function toApp(msg) {
+    if (appWin && appOrigin) { try { appWin.postMessage(msg, appOrigin); } catch (e) {} }
+  }
+
+  // ---------- load the app ----------
+  function showProblem(msg) {
+    ring.classList.add('hidden');
+    splashMsg.textContent = msg;
+    retryBtn.classList.remove('hidden');
+    splash.classList.remove('hide');
+  }
+  function loadApp() {
+    appReady = false;
+    retryBtn.classList.add('hidden');
+    ring.classList.remove('hidden');
+    splash.classList.remove('hide');
+    clearTimeout(slowTimer);
+    if (!/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)/.test(APP_URL)) {
+      showProblem('PowerStock is not set up yet. Open config.js in the launcher folder and paste the Web app URL.');
+      return;
+    }
+    if (!navigator.onLine) {
+      showProblem('No internet connection. Connect to the internet and try again.');
+    } else {
+      splashMsg.textContent = 'Opening…';
+      frame.src = APP_URL;
+      slowTimer = setTimeout(function () {
+        if (!appReady) showProblem('This is taking longer than usual. Check the internet and try again.');
+      }, 25000);
+    }
+  }
+  window.loadApp = loadApp;
+  function appIsReady() {
+    appReady = true;
+    clearTimeout(slowTimer);
+    splash.classList.add('hide');
+  }
+  window.addEventListener('online', function () { if (!appReady) loadApp(); });
+
+  // ---------- camera scanner on top of the app ----------
+  var scanner = null, scanning = false, lastCode = '', lastTime = 0;
+  var scanEl = document.getElementById('scan');
+  var scanStatus = document.getElementById('scanStatus');
+  function setScanStatus(t, cls) { scanStatus.textContent = t; scanStatus.className = cls || ''; }
+
+  function openScan() {
+    scanEl.classList.add('open');
+    setScanStatus('Starting camera…');
+    if (typeof Html5Qrcode === 'undefined') { setScanStatus('Scanner could not load. Check the internet.', 'err'); return; }
+    stopScanner().then(function () {
+      scanner = new Html5Qrcode('reader');
+      var F = Html5QrcodeSupportedFormats;
+      return scanner.start({ facingMode: 'environment' }, {
+        fps: 10,
+        qrbox: { width: 280, height: 140 },
+        formatsToSupport: [F.CODE_128, F.CODE_39, F.CODE_93, F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.QR_CODE]
+      }, onDecoded, function () {});
+    }).then(function () {
+      scanning = true;
+      setScanStatus('Scanning… point at the barcode.');
+    }).catch(function (err) {
+      var n = err && err.name ? err.name : '';
+      setScanStatus(
+        n === 'NotAllowedError' ? 'Camera permission was denied. Allow camera access for PowerStock in the phone settings.' :
+        n === 'NotFoundError' ? 'No camera was found on this phone.' :
+        n === 'NotReadableError' ? 'The camera is being used by another app.' :
+        'Could not start the camera: ' + (err && err.message ? err.message : err), 'err');
+    });
+  }
+  function onDecoded(text) {
+    var code = String(text || '').trim();
+    if (!code) return;
+    var now = Date.now();
+    if (code === lastCode && now - lastTime < 2000) return;
+    lastCode = code; lastTime = now;
+    if (navigator.vibrate) { try { navigator.vibrate(80); } catch (e) {} }
+    setScanStatus('Scanned: ' + code, 'ok');
+    // The app decides if the scan is valid; it asks us to close the camera when it is.
+    toApp({ type: 'POWERSTOCK_SCAN', code: code });
+  }
+  function stopScanner() {
+    var s = scanner; scanner = null;
+    if (!s) { scanning = false; return Promise.resolve(); }
+    return Promise.resolve(scanning ? s.stop() : null).catch(function () {}).then(function () {
+      try { s.clear(); } catch (e) {}
+      scanning = false;
+    });
+  }
+  function closeScan() {
+    scanEl.classList.remove('open');
+    return stopScanner();
+  }
+  function cancelScan() {
+    closeScan();
+    toApp({ type: 'POWERSTOCK_SCAN_CANCEL' });
+  }
+  window.cancelScan = cancelScan;
+
+  // ---------- phone Back button ----------
+  // Android's Back should go "home" inside PowerStock first, and only close the app
+  // from the home screen. A history entry is added after a real tap (browsers ignore
+  // entries added without one).
+  var needPush = true, backTimer = null;
+  try { history.replaceState({ ps: 0 }, ''); } catch (e) {}
+  function ensureEntry() {
+    if (!needPush) return;
+    try { history.pushState({ ps: 1 }, ''); needPush = false; } catch (e) {}
+  }
+  function leave() { try { history.back(); } catch (e) {} }
+  window.addEventListener('popstate', function () {
+    needPush = true;
+    if (scanEl.classList.contains('open')) { cancelScan(); return; }
+    if (!appWin) { leave(); return; }
+    clearTimeout(backTimer);
+    backTimer = setTimeout(leave, 700);           // app did not answer: just leave
+    toApp({ type: 'POWERSTOCK_BACK' });
+  });
+
+  // ---------- messages from the app ----------
+  window.addEventListener('message', function (ev) {
+    var d = ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (!isAppOrigin(ev.origin)) return;
+    switch (d.type) {
+      case 'POWERSTOCK_HELLO':
+        appWin = ev.source; appOrigin = ev.origin;
+        toApp({ type: 'POWERSTOCK_READY' });
+        break;
+      case 'POWERSTOCK_APP_READY':
+        appWin = ev.source; appOrigin = ev.origin;
+        appIsReady();
+        break;
+      case 'POWERSTOCK_TAP':
+        ensureEntry();
+        break;
+      case 'POWERSTOCK_SCAN_REQUEST':
+        appWin = ev.source; appOrigin = ev.origin;
+        ensureEntry();
+        openScan();
+        break;
+      case 'POWERSTOCK_SCAN_CLOSE':
+        closeScan();
+        break;
+      case 'POWERSTOCK_BACK_RESULT':
+        clearTimeout(backTimer);
+        if (!d.handled) leave();
+        break;
+    }
+  });
+
+  // ---------- install + background updates ----------
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').then(function (reg) {
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden) { try { reg.update(); } catch (e) {} }
+      });
+    }).catch(function () {});
+    function showUpdate() { document.getElementById('updateBar').classList.remove('hidden'); }
+    navigator.serviceWorker.addEventListener('message', function (ev) {
+      if (ev.data && ev.data.type === 'POWERSTOCK_UPDATE_READY') showUpdate();
+    });
+    // An update found while this page was still starting up is left as a note in the
+    // cache; show it if it was found after this page began loading.
+    function checkUpdateNote() {
+      if (!window.caches) return;
+      caches.match(new URL('__update-flag', location.href).href).then(function (r) {
+        return r ? r.text() : '';
+      }).then(function (t) {
+        if (t && Number(t) >= performance.timeOrigin - 1000) showUpdate();
+      }).catch(function () {});
+    }
+    setTimeout(checkUpdateNote, 1500);
+    setTimeout(checkUpdateNote, 5000);
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) setTimeout(checkUpdateNote, 1500); });
+  }
+
+  loadApp();
+})();
+</script>
+</body>
+</html>
